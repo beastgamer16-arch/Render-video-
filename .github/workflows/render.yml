@@ -1,0 +1,124 @@
+name: Render Giant Footprints HD
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: 'Direct download URL to Giant_Footprints_HD_project.zip (from GitHub Release or Drive)'
+        required: true
+        type: string
+      chunks:
+        description: 'Number of parallel runners (max 20 on free tier)'
+        required: false
+        default: '20'
+        type: string
+
+jobs:
+  render-chunks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    steps:
+      - name: Download & unzip project
+        run: |
+          mkdir -p project
+          curl -sSLf -o project.zip "${{ inputs.zip_url }}"
+          unzip -q project.zip -d project
+          DIR=$(find project -maxdepth 2 -name package.json -printf '%h\n' | head -n 1)
+          echo "PROJ_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies & Chrome libs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 || true
+          cd "$PROJ_DIR"
+          npm install --no-audit --no-fund
+          npx remotion browser ensure
+
+      - name: Render assigned frame chunk
+        run: |
+          cd "$PROJ_DIR"
+          TOTAL=10378
+          NUM=${{ inputs.chunks }}
+          IDX=${{ matrix.chunk }}
+          SIZE=$(( (TOTAL + NUM - 1) / NUM ))
+          START=$(( IDX * SIZE ))
+          END=$(( START + SIZE - 1 ))
+          if [ "$START" -ge "$TOTAL" ]; then
+            echo "Chunk $IDX beyond total frames, skipping"
+            exit 0
+          fi
+          if [ "$END" -ge "$TOTAL" ]; then
+            END=$(( TOTAL - 1 ))
+          fi
+          mkdir -p out
+          printf "Rendering frames %d-%d of %d\n" "$START" "$END" "$TOTAL"
+          npx remotion render src/index.js Film "out/chunk_$(printf '%02d' $IDX).mp4" \
+            --frames="${START}-${END}" \
+            --muted \
+            --gl=angle \
+            --concurrency=2 \
+            --crf=16 \
+            --timeout=300000
+
+      - name: Upload chunk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: ${{ env.PROJ_DIR }}/out/chunk_*.mp4
+          if-no-files-found: ignore
+          retention-days: 3
+
+  merge:
+    needs: render-chunks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download project zip (for audio)
+        run: |
+          mkdir -p project
+          curl -sSLf -o project.zip "${{ inputs.zip_url }}"
+          unzip -q project.zip -d project
+          DIR=$(find project -maxdepth 2 -name package.json -printf '%h\n' | head -n 1)
+          echo "PROJ_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Download all video chunks
+        uses: actions/download-artifact@v4
+        with:
+          path: chunks
+          pattern: chunk-*
+          merge-multiple: true
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Concatenate chunks and mix audio
+        run: |
+          ls -1 chunks/chunk_*.mp4 | sort | sed "s/^/file '/;s/$/'/" > concat.txt
+          cat concat.txt
+          ffmpeg -y -v error -f concat -safe 0 -i concat.txt \
+            -i "$PROJ_DIR/public/vo.wav" \
+            -i "$PROJ_DIR/public/sfx.wav" \
+            -filter_complex "[1:a]aresample=48000,aformat=channel_layouts=stereo[v];[2:a]aresample=48000,aformat=channel_layouts=stereo[s];[v][s]amix=2:normalize=0,alimiter=limit=.97:level=0[a]" \
+            -map 0:v -map "[a]" \
+            -c:v copy -c:a aac -b:a 192k \
+            -shortest -movflags +faststart \
+            Giant_Footprints_FINAL.mp4
+          ls -lh Giant_Footprints_FINAL.mp4
+
+      - name: Upload final HD video
+        uses: actions/upload-artifact@v4
+        with:
+          name: Giant_Footprints_FINAL
+          path: Giant_Footprints_FINAL.mp4
+          retention-days: 7
